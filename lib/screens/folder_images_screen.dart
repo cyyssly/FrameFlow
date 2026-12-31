@@ -14,6 +14,7 @@ import 'package:frame_flow/widgets/masonry_image_grid.dart';
 import 'package:frame_flow/widgets/browse_layout_icon.dart';
 import 'package:frame_flow/widgets/sort_alphabet_icon.dart';
 import 'package:frame_flow/utils/filename_compare.dart';
+import 'package:frame_flow/utils/archive_path.dart';
 import 'package:frame_flow/l10n/app_localizations.dart';
 
 /// 瀑布流排序方式（菜单项）
@@ -41,10 +42,14 @@ class FolderImagesScreen extends StatefulWidget {
   /// 这些路径的图片合并在一起展示；桌面端恒为空。
   final List<String> extraFolderPaths;
 
+  /// 非空时表示正在浏览该压缩包内的图片
+  final String? archivePath;
+
   const FolderImagesScreen({
     super.key,
     required this.folderPath,
     this.extraFolderPaths = const [],
+    this.archivePath,
   });
 
   /// 本次浏览覆盖的全部文件夹路径（首个为主路径，用于排序/布局记忆）
@@ -82,6 +87,9 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
   /// 避免把「旧顺序下的这一批已就绪」错误地记到新顺序的批次边界上。
   int _batchGeneration = 0;
 
+  /// 上次加载时使用的展示方式，设置变化后需要重新扫描
+  FileDisplayMode? _lastDisplayMode;
+
   @override
   void initState() {
     super.initState();
@@ -89,6 +97,18 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
     _restoreBrowseLayout();
     _loadImages();
     HardwareKeyboard.instance.addHandler(_hardwareKeyHandler);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final mode = Provider.of<SettingsProvider>(context).fileDisplayMode;
+    if (_lastDisplayMode != null && _lastDisplayMode != mode) {
+      _lastDisplayMode = mode;
+      unawaited(_loadImages());
+    } else {
+      _lastDisplayMode = mode;
+    }
   }
 
   /// 恢复该文件夹上次使用的排序方式；用户未选择过时跟随设置页的播放顺序
@@ -171,7 +191,7 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
         key == LogicalKeyboardKey.numpadEnter) {
       // 加载（扫描）期间或暂无可播放图片时，重复按 Enter 直接忽略
       if (_isLoading || _items.isEmpty) return true;
-      _startPlaybackFrom(0);
+      unawaited(_startPlaybackFrom(0));
       return true;
     }
     if (key == LogicalKeyboardKey.f11) {
@@ -195,19 +215,46 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
 
   Future<void> _loadImages() async {
     final settings = Provider.of<SettingsProvider>(context, listen: false);
-    // 移动端同名文件夹会归并展示：逐个扫描后按图片键去重，
-    // 避免同一图片因路径重复出现在列表中
-    final unique = <String, ImageItem>{};
-    for (final path in widget.allFolderPaths) {
-      final items = await ImageScanService.scanFolder(path, settings);
-      for (final item in items) {
-        unique.putIfAbsent(item.key, () => item);
+    final loadGeneration = ++_batchGeneration;
+    List<ImageItem> loaded;
+    if (widget.archivePath != null) {
+      loaded = await ImageScanService.scanArchiveFolder(
+        widget.archivePath!,
+        settings,
+      );
+    } else if (settings.fileDisplayMode == FileDisplayMode.folderStructure) {
+      // 结构展示：子文件夹 / 压缩包卡片与当前目录图片
+      final unique = <String, ImageItem>{};
+      for (final path in widget.allFolderPaths) {
+        final entries = await ImageScanService.scanFolderEntries(
+          path,
+          settings,
+        );
+        for (final item in entries) {
+          unique.putIfAbsent(item.key, () => item);
+        }
       }
+      loaded = unique.values.toList();
+    } else {
+      // 平铺展示：始终递归包含所有子文件夹（及压缩包内）的图片
+      final unique = <String, ImageItem>{};
+      for (final path in widget.allFolderPaths) {
+        final scanned = await ImageScanService.scanFolder(
+          path,
+          settings,
+          recursiveOverride: true,
+          expandArchives: true,
+        );
+        for (final item in scanned) {
+          unique.putIfAbsent(item.key, () => item);
+        }
+      }
+      loaded = unique.values.toList();
     }
-    final items = unique.values.toList();
-    if (!mounted) return;
+    if (!mounted || loadGeneration != _batchGeneration) return;
     setState(() {
-      _allItems = items;
+      _allItems = loaded;
+      _selectedIndex = null;
       // 首屏按当前排序方式排列（默认：文件名顺序）
       _applySortToAllItems();
       _items = _allItems.take(_pageSize).toList();
@@ -276,9 +323,10 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
     final pendingIndexes = <int>[];
     final pendingPaths = <String>[];
     for (var i = 0; i < batch.length; i++) {
-      if (batch[i].aspectRatio == null) {
+      if (batch[i].aspectRatio == null &&
+          batch[i].archiveToolRequirement == null) {
         pendingIndexes.add(i);
-        pendingPaths.add(batch[i].path);
+        pendingPaths.add(batch[i].displayImagePath);
       }
     }
     if (pendingPaths.isEmpty) return;
@@ -301,14 +349,7 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
         if (ratio == null) continue;
         final i = pendingIndexes[k];
         final item = batch[i];
-        final updated = ImageItem(
-          name: item.name,
-          path: item.path,
-          aspectRatio: ratio,
-          // 保留扫描阶段已读取的元数据，否则按时间/大小排序时又要重新读盘
-          modifiedAt: item.modifiedAt,
-          size: item.size,
-        );
+        final updated = item.copyWith(aspectRatio: ratio);
         // 更新全部列表
         final allIndex = allIndexByPath[item.path];
         if (allIndex != null) _allItems[allIndex] = updated;
@@ -324,10 +365,7 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
   /// 预解码指定图片的像素，填充 [ImageCache]
   Future<void> _precacheBatch(List<ImageItem> batch) async {
     if (!mounted || batch.isEmpty) return;
-    await MasonryImageGrid.precacheAll(
-      batch.map((e) => e.path).toList(),
-      context,
-    );
+    await MasonryImageGrid.precacheItems(batch, context);
   }
 
   // ── 排序 ──
@@ -336,27 +374,50 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
   /// 全部采用「先取键、再按键排序」：比较回调内只查表，不做文件 I/O，
   /// 也不重复转换文件名，几万张图排序也能瞬时完成。
   void _applySortToAllItems() {
+    // 始终按分类排序：子文件夹在前、压缩包在中间、图片在最后；
+    // 分类内部再按当前排序方式排列。
+    final folders = <ImageItem>[];
+    final archives = <ImageItem>[];
+    final images = <ImageItem>[];
+    for (final item in _allItems) {
+      switch (item.kind) {
+        case ImageItemKind.folder:
+          folders.add(item);
+        case ImageItemKind.archive:
+          archives.add(item);
+        case ImageItemKind.image:
+          images.add(item);
+      }
+    }
+    _sortPlainItems(folders);
+    _sortPlainItems(archives);
+    _sortPlainItems(images);
+    _allItems = [...folders, ...archives, ...images];
+  }
+
+  /// 按当前排序方式排列同类条目
+  void _sortPlainItems(List<ImageItem> items) {
     switch (_sortAction) {
       case _SortAction.nameAsc:
-        sortByFileName(_allItems, (item) => item.name);
+        sortByFileName(items, (item) => item.name);
       case _SortAction.nameDesc:
-        sortByFileName(_allItems, (item) => item.name, descending: true);
+        sortByFileName(items, (item) => item.name, descending: true);
       case _SortAction.timeNewest:
-        final times = [for (final item in _allItems) _modifiedTimeOf(item)];
-        _sortIndexed(_allItems, (a, b) => times[b].compareTo(times[a]));
+        final times = [for (final item in items) _modifiedTimeOf(item)];
+        _sortIndexed(items, (a, b) => times[b].compareTo(times[a]));
       case _SortAction.timeOldest:
-        final times = [for (final item in _allItems) _modifiedTimeOf(item)];
-        _sortIndexed(_allItems, (a, b) => times[a].compareTo(times[b]));
+        final times = [for (final item in items) _modifiedTimeOf(item)];
+        _sortIndexed(items, (a, b) => times[a].compareTo(times[b]));
       case _SortAction.sizeLargest:
-        final sizes = [for (final item in _allItems) _sizeOf(item)];
-        _sortIndexed(_allItems, (a, b) => sizes[b].compareTo(sizes[a]));
+        final sizes = [for (final item in items) _sizeOf(item)];
+        _sortIndexed(items, (a, b) => sizes[b].compareTo(sizes[a]));
       case _SortAction.sizeSmallest:
-        final sizes = [for (final item in _allItems) _sizeOf(item)];
-        _sortIndexed(_allItems, (a, b) => sizes[a].compareTo(sizes[b]));
+        final sizes = [for (final item in items) _sizeOf(item)];
+        _sortIndexed(items, (a, b) => sizes[a].compareTo(sizes[b]));
       case _SortAction.random:
-        _allItems.shuffle();
+        items.shuffle();
       case _SortAction.newPreferred:
-        SlideProvider.applyNewPreferredOrder(_allItems);
+        SlideProvider.applyNewPreferredOrder(items);
     }
   }
 
@@ -371,6 +432,7 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
   int _sizeOf(ImageItem item) {
     final known = item.size;
     if (known != null) return known;
+    if (item.isArchiveEntry || item.isFolder) return 0;
     try {
       return File(item.path).lengthSync();
     } catch (_) {
@@ -383,6 +445,7 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
   DateTime _modifiedTimeOf(ImageItem item) {
     final known = item.modifiedAt;
     if (known != null) return known;
+    if (item.isArchiveEntry) return DateTime.fromMillisecondsSinceEpoch(0);
     try {
       return File(item.path).lastModifiedSync();
     } catch (_) {
@@ -529,10 +592,31 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
   /// 卡片右下角按钮的统一行为：按「删除行为」设置执行排除播放或实际删除
   void _applyDeleteAction(ImageItem item) {
     final settings = Provider.of<SettingsProvider>(context, listen: false);
+    final loc = AppLocalizations.of(context);
+    if (item.isFolder) {
+      if (settings.deleteAction == DeleteAction.exclude) {
+        unawaited(_excludeFolder(item));
+      } else {
+        unawaited(_confirmAndDeleteFolder(item));
+      }
+      return;
+    }
+    if (item.isArchive) {
+      if (settings.deleteAction == DeleteAction.exclude) {
+        unawaited(_excludeArchive(item));
+      } else {
+        unawaited(_confirmAndDeleteArchive(item));
+      }
+      return;
+    }
+    if (item.isArchiveEntry && settings.deleteAction == DeleteAction.delete) {
+      _showSnack(loc.archiveEntryDeleteUnsupported);
+      return;
+    }
     if (settings.deleteAction == DeleteAction.exclude) {
       _excludeImage(item.path);
     } else {
-      _deleteImage(item);
+      unawaited(_deleteImage(item));
     }
   }
 
@@ -547,51 +631,264 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
     _showSnack(AppLocalizations.of(context).deletedToTrash);
   }
 
-  /// 卡片短按：桌面端直接播放；手机端按「短按行为」设置执行播放或选中
+  /// 整体排除子文件夹内所有图片（含嵌套子文件夹与压缩包内图片）
+  Future<void> _excludeFolder(ImageItem item) async {
+    final settings = Provider.of<SettingsProvider>(context, listen: false);
+    final images = await ImageScanService.scanFolder(
+      item.path,
+      settings,
+      recursiveOverride: true,
+      expandArchives: true,
+      includeExcluded: true,
+    );
+    settings.addExcludedPaths(images.map((entry) => entry.path));
+    if (!mounted) return;
+    setState(() {
+      _selectedIndex = null;
+      _removeFromLists(item.path);
+    });
+    _showSnack(AppLocalizations.of(context).subfolderExcluded);
+  }
+
+  /// 整体排除压缩包内所有图片
+  Future<void> _excludeArchive(ImageItem item) async {
+    final settings = Provider.of<SettingsProvider>(context, listen: false);
+    if (item.archiveToolRequirement != null) {
+      // 无法读取内容的压缩包直接排除压缩包本身
+      settings.addExcludedPath(item.path);
+    } else {
+      final images = await ImageScanService.scanArchiveFolder(
+        item.path,
+        settings,
+        includeExcluded: true,
+      );
+      settings.addExcludedPaths(images.map((entry) => entry.path));
+    }
+    if (!mounted) return;
+    setState(() {
+      _selectedIndex = null;
+      _removeFromLists(item.path);
+    });
+    _showSnack(AppLocalizations.of(context).archiveExcluded);
+  }
+
+  Future<bool> _confirmDelete({
+    required String title,
+    required String message,
+  }) async {
+    final loc = AppLocalizations.of(context);
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(loc.cancel),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: Text(loc.deleteImage),
+          ),
+        ],
+      ),
+    );
+    return result ?? false;
+  }
+
+  Future<void> _confirmAndDeleteFolder(ImageItem item) async {
+    final loc = AppLocalizations.of(context);
+    final confirmed = await _confirmDelete(
+      title: loc.confirmDeleteFolderTitle,
+      message: loc.confirmDeleteFolderMessage(item.name),
+    );
+    if (!confirmed || !mounted) return;
+    final settings = Provider.of<SettingsProvider>(context, listen: false);
+    var ok = await MediaStoreService.deleteToTrash([item.path]);
+    if (!ok) {
+      // 部分平台不支持直接删除目录，退回逐个删除其中的图片与压缩包
+      final items = await ImageScanService.scanFolder(
+        item.path,
+        settings,
+        recursiveOverride: true,
+        expandArchives: true,
+        includeExcluded: true,
+      );
+      final paths = <String>{};
+      for (final child in items) {
+        final parts = ArchivePath.parse(child.path);
+        paths.add(parts?.archivePath ?? child.path);
+      }
+      if (paths.isNotEmpty) {
+        ok = await MediaStoreService.deleteToTrash(paths.toList());
+      }
+    }
+    if (!mounted) return;
+    if (!ok) {
+      _showSnack(loc.deleteFailed);
+      return;
+    }
+    setState(() {
+      _selectedIndex = null;
+      _removeFromLists(item.path);
+    });
+    _showSnack(loc.subfolderDeleted);
+  }
+
+  Future<void> _confirmAndDeleteArchive(ImageItem item) async {
+    final loc = AppLocalizations.of(context);
+    final confirmed = await _confirmDelete(
+      title: loc.confirmDeleteArchiveTitle,
+      message: loc.confirmDeleteArchiveMessage(item.name),
+    );
+    if (!confirmed || !mounted) return;
+    final ok = await MediaStoreService.deleteToTrash([item.path]);
+    if (!mounted) return;
+    if (!ok) {
+      _showSnack(loc.deleteFailed);
+      return;
+    }
+    setState(() {
+      _selectedIndex = null;
+      _removeFromLists(item.path);
+    });
+    _showSnack(loc.archiveDeleted);
+  }
+
+  /// 进入子文件夹或压缩包内的图片展示
+  Future<void> _openEntry(ImageItem item) async {
+    if (!item.isFolder && !item.isArchive) return;
+    if (item.archiveToolRequirement != null) {
+      _showSnack(
+        AppLocalizations.of(
+          context,
+        ).archiveToolRequirementText(item.archiveToolRequirement),
+      );
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => FolderImagesScreen(
+          folderPath: item.path,
+          archivePath: item.isArchive ? item.path : null,
+        ),
+      ),
+    );
+    if (mounted) {
+      await _loadImages();
+    }
+  }
+
+  /// 卡片短按：文件夹/压缩包卡片进入下一层；图片按既有短按行为处理
   void _handleCardTap(int index) {
+    if (index < 0 || index >= _items.length) return;
+    final item = _items[index];
     final isMobile = Platform.isAndroid || Platform.isIOS;
+    if (!item.isPlainImage) {
+      if (!isMobile) {
+        unawaited(_openEntry(item));
+        return;
+      }
+      final settings = Provider.of<SettingsProvider>(context, listen: false);
+      if (settings.mobileTapAction == MobileTapAction.play ||
+          _selectedIndex == index) {
+        unawaited(_openEntry(item));
+      } else {
+        setState(() => _selectedIndex = index);
+      }
+      return;
+    }
     if (!isMobile) {
-      _startPlaybackFrom(index);
+      unawaited(_startPlaybackFrom(index));
       return;
     }
     final settings = Provider.of<SettingsProvider>(context, listen: false);
     if (settings.mobileTapAction == MobileTapAction.play ||
         _selectedIndex == index) {
-      _startPlaybackFrom(index);
+      unawaited(_startPlaybackFrom(index));
     } else {
       setState(() => _selectedIndex = index);
     }
   }
 
-  /// 长按：手机端「播放」模式下用于选中，其余情况直接播放
+  /// 长按：文件夹/压缩包卡片进入下一层；图片沿用原有长按行为
   void _handleCardLongPress(int index) {
+    if (index < 0 || index >= _items.length) return;
+    final item = _items[index];
     final isMobile = Platform.isAndroid || Platform.isIOS;
     final settings = Provider.of<SettingsProvider>(context, listen: false);
+    if (!item.isPlainImage) {
+      if (isMobile && settings.mobileTapAction == MobileTapAction.play) {
+        // 与图片一致：长按用于选中并显示操作按钮
+        setState(() => _selectedIndex = index);
+      } else {
+        unawaited(_openEntry(item));
+      }
+      return;
+    }
     if (isMobile && settings.mobileTapAction == MobileTapAction.play) {
       setState(() => _selectedIndex = index);
       return;
     }
-    _startPlaybackFrom(index);
+    unawaited(_startPlaybackFrom(index));
   }
 
-  /// 从瀑布流进入幻灯播放。
-  ///
-  /// 播放范围限定为当前文件夹：使用本次扫描到的全部图片（而不是仅已加载的
-  /// 那一批），顺序沿用瀑布流当前的排序方式（而不是设置页的播放顺序），
-  /// 起点为被点中的那张图片。
-  void _startPlaybackFrom(int index) {
+  /// 当前展示页的播放列表：
+  /// - 压缩包页面：包内所有图片
+  /// - 结构展示：跟随「播放时包含子文件夹」设置（关闭时只播放当前目录图片）
+  /// - 平铺展示：当前展示的所有图片（本身已递归包含子文件夹）
+  Future<List<ImageItem>> _playbackImages() async {
+    final settings = Provider.of<SettingsProvider>(context, listen: false);
+    if (widget.archivePath != null) {
+      return _allItems.where((item) => item.isPlainImage).toList();
+    }
+    if (settings.fileDisplayMode == FileDisplayMode.folderStructure) {
+      final unique = <String, ImageItem>{};
+      for (final path in widget.allFolderPaths) {
+        final scanned = await ImageScanService.scanFolder(path, settings);
+        for (final item in scanned) {
+          unique.putIfAbsent(item.key, () => item);
+        }
+      }
+      final images = unique.values.toList();
+      _sortPlainItems(images);
+      return images;
+    }
+    return _allItems.where((item) => item.isPlainImage).toList();
+  }
+
+  /// 从瀑布流指定卡片进入幻灯播放
+  Future<void> _startPlaybackFrom(int index) async {
     if (index < 0 || index >= _items.length) return;
     final item = _items[index];
+    if (!item.isPlainImage) {
+      await _openEntry(item);
+      return;
+    }
+    final playback = await _playbackImages();
+    if (!mounted || playback.isEmpty) return;
     final slideProvider = Provider.of<SlideProvider>(context, listen: false);
-
-    slideProvider.setImages(_allItems.toList(), followListOrder: true);
+    slideProvider.setImages(playback, followListOrder: true);
     // 排序后重新定位被点中的图片；理论上必然能找到，兜底回到第一张
     final startIndex = slideProvider.images.indexWhere(
       (image) => image.path == item.path,
     );
     slideProvider.goToImage(startIndex >= 0 ? startIndex : 0);
     slideProvider.startPlay();
+    setState(() => _selectedIndex = null);
+    openPlayerScreen(context);
+  }
 
+  /// 顶栏播放按钮：从第一张可播放图片开始
+  Future<void> _startPlayback() async {
+    final playback = await _playbackImages();
+    if (!mounted || playback.isEmpty) return;
+    final slideProvider = Provider.of<SlideProvider>(context, listen: false);
+    slideProvider.setImages(playback, followListOrder: true);
+    slideProvider.goToImage(0);
+    slideProvider.startPlay();
     setState(() => _selectedIndex = null);
     openPlayerScreen(context);
   }
@@ -617,9 +914,11 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: Text(
-            Platform.isAndroid
-                ? _getLastPathSegment(widget.folderPath)
-                : widget.folderPath,
+            widget.archivePath != null
+                ? _getLastPathSegment(widget.archivePath!)
+                : (Platform.isAndroid
+                      ? _getLastPathSegment(widget.folderPath)
+                      : widget.folderPath),
             overflow: TextOverflow.ellipsis,
           ),
           centerTitle: true,
@@ -629,7 +928,7 @@ class _FolderImagesScreenState extends State<FolderImagesScreen> {
               IconButton(
                 tooltip: loc.startPlay,
                 icon: const Icon(Icons.play_arrow),
-                onPressed: () => _startPlaybackFrom(0),
+                onPressed: () => unawaited(_startPlayback()),
               ),
               BrowseLayoutMenuButton(
                 value: _browseLayout,

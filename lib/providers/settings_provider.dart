@@ -35,6 +35,14 @@ enum DeleteAction {
   delete, // 实际删除
 }
 
+/// 文件夹展示页的展示方式
+///
+/// 按下标持久化到 SharedPreferences，新增项请追加在末尾。
+enum FileDisplayMode {
+  folderStructure, // 按子文件夹结构展示（默认）
+  flat, // 全部平铺展示
+}
+
 enum ImageOrientation {
   landscape, // 横屏
   portrait, // 竖屏
@@ -108,6 +116,7 @@ class SettingsProvider extends ChangeNotifier {
 
   // 文件与目录相关
   bool _recursiveScan = true;
+  FileDisplayMode _fileDisplayMode = FileDisplayMode.folderStructure;
   FileListInfo _fileListInfo = FileListInfo.none;
   BrowseLayout _browseLayout = BrowseLayout.masonry;
 
@@ -242,6 +251,7 @@ class SettingsProvider extends ChangeNotifier {
   int get controlsHideDelay => _controlsHideDelay;
   bool get keepControlsOnPause => _keepControlsOnPause;
   bool get recursiveScan => _recursiveScan;
+  FileDisplayMode get fileDisplayMode => _fileDisplayMode;
   FileListInfo get fileListInfo => _fileListInfo;
   BrowseLayout get browseLayout => _browseLayout;
   bool get closeToTray => _closeToTray;
@@ -419,6 +429,13 @@ class SettingsProvider extends ChangeNotifier {
 
   void setRecursiveScan(bool value) {
     _recursiveScan = value;
+    notifyListeners();
+    _saveSettings();
+  }
+
+  void setFileDisplayMode(FileDisplayMode value) {
+    if (_fileDisplayMode == value) return;
+    _fileDisplayMode = value;
     notifyListeners();
     _saveSettings();
   }
@@ -800,13 +817,23 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   void addExcludedPath(String path) {
-    // 排除记录归属于图片所在库（远程排除时激活库可能不是该文件所在的库）；
-    // 不属于任何库时归入当前激活库
-    final target =
-        libraryContainingPath(path, includeHidden: true) ?? activeLibrary;
-    final list = target?.excludedPaths ?? _excludedPaths;
-    if (list.contains(path)) return;
-    list.add(path);
+    addExcludedPaths([path]);
+  }
+
+  /// 批量添加排除路径，只触发一次通知与保存
+  void addExcludedPaths(Iterable<String> paths) {
+    var changed = false;
+    for (final path in paths) {
+      // 排除记录归属于图片所在库（远程排除时激活库可能不是该文件所在的库）；
+      // 不属于任何库时归入当前激活库
+      final target =
+          libraryContainingPath(path, includeHidden: true) ?? activeLibrary;
+      final list = target?.excludedPaths ?? _excludedPaths;
+      if (list.contains(path)) continue;
+      list.add(path);
+      changed = true;
+    }
+    if (!changed) return;
     notifyListeners();
     _saveSettings();
   }
@@ -947,6 +974,11 @@ class SettingsProvider extends ChangeNotifier {
     _controlsHideDelay = prefs.getInt('controlsHideDelay') ?? 3;
     _keepControlsOnPause = prefs.getBool('keepControlsOnPause') ?? false;
     _recursiveScan = prefs.getBool('recursiveScan') ?? true;
+    final fileDisplayModeIndex = (prefs.getInt('fileDisplayMode') ?? 0).clamp(
+      0,
+      FileDisplayMode.values.length - 1,
+    );
+    _fileDisplayMode = FileDisplayMode.values[fileDisplayModeIndex];
     final fileListInfoIndex = (prefs.getInt('fileListInfoMode') ?? 0).clamp(
       0,
       FileListInfo.values.length - 1,
@@ -1192,6 +1224,7 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setInt('controlsHideDelay', _controlsHideDelay);
     await prefs.setBool('keepControlsOnPause', _keepControlsOnPause);
     await prefs.setBool('recursiveScan', _recursiveScan);
+    await prefs.setInt('fileDisplayMode', _fileDisplayMode.index);
     await prefs.setInt('fileListInfoMode', _fileListInfo.index);
     await prefs.setInt('browseLayout', _browseLayout.index);
     await prefs.setBool('closeToTray', _closeToTray);

@@ -1,87 +1,185 @@
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
-import 'package:image/image.dart' as img;
 import 'package:frame_flow/models/image_item.dart';
 import 'package:frame_flow/providers/settings_provider.dart';
+import 'package:frame_flow/services/archive_service.dart';
 import 'package:frame_flow/services/image_formats.dart';
 import 'package:frame_flow/services/media_store_service.dart';
+import 'package:frame_flow/utils/archive_path.dart';
+import 'package:frame_flow/utils/filename_compare.dart';
+import 'package:frame_flow/utils/image_header_parser.dart';
+
+/// 文件夹统计结果（供文件夹管理页展示）
+class FolderStats {
+  final int imageCount;
+  final int subfolderCount;
+
+  const FolderStats({required this.imageCount, required this.subfolderCount});
+}
 
 /// 图片扫描与元数据读取服务
 class ImageScanService {
   /// 扫描文件夹中的图片（Android 走 MediaStore，桌面走文件系统）
   ///
-  /// 扫描结果会剔除 [SettingsProvider.excludedPaths] 中记录的图片：
-  /// 排除操作只是把路径记进设置，若不在扫描时过滤，退出页面重新进入后
-  /// 被排除的图片会再次出现。
+  /// 扫描结果会剔除 [SettingsProvider.excludedPaths] 中记录的图片。
   ///
-  /// [recursiveOverride] 用于覆盖设置中的「包含子文件夹」：传入 `false`
+  /// [recursiveOverride] 覆盖设置中的「播放时包含子文件夹」：传入 `false`
   /// 强制只扫描当前目录，`null` 表示跟随设置。
+  ///
+  /// [expandArchives] 为 true（默认）且递归扫描时，会把压缩包内的图片
+  /// 作为虚拟路径条目一起返回；[includeExcluded] 为 true 时不过滤排除记录。
   static Future<List<ImageItem>> scanFolder(
     String folderPath,
     SettingsProvider settings, {
     bool? recursiveOverride,
+    bool expandArchives = true,
+    bool includeExcluded = false,
   }) async {
-    // Windows 文件路径不区分大小写，统一转小写比较，避免因大小写差异漏过滤
-    final excluded = {
-      for (final path in settings.excludedPaths)
-        Platform.isWindows ? path.toLowerCase() : path,
-    };
-    bool notExcluded(ImageItem item) => !excluded.contains(
-      Platform.isWindows ? item.path.toLowerCase() : item.path,
-    );
+    final excluded = _excludedSet(settings);
+    final lowerCase = Platform.isWindows;
+    final recursive = recursiveOverride ?? settings.recursiveScan;
 
-    // Android 端通过 MediaStore 查询（绕过 Scoped Storage 限制）
     if (Platform.isAndroid) {
-      // MediaStore 已索引好宽高，直接透传，调用方无需再读原图
-      final images = await MediaStoreService.getFolderImages(folderPath);
-      return images
-          .where((item) => isSupportedImagePath(item.path) && notExcluded(item))
-          .toList();
+      return _androidScanFolder(
+        folderPath,
+        excluded: excluded,
+        recursive: recursive,
+        expandArchives: expandArchives,
+        includeExcluded: includeExcluded,
+      );
     }
 
-    // 桌面端使用文件系统 API。
-    //
-    // 列目录与读取元数据全部放进后台 isolate 并用同步 API 执行：
-    // 原先在主 isolate 里对每个文件 `await file.stat()`，数万张图会产生
-    // 上万个串行的异步系统调用，启动扫描要花好几秒且与 UI 争抢主线程。
-    final items = await compute(
+    return compute(
       _scanFolderSync,
       _ScanFolderRequest(
         folderPath: folderPath,
-        recursive: recursiveOverride ?? settings.recursiveScan,
+        recursive: recursive,
+        expandArchives: expandArchives,
+        excludedPaths: excluded,
+        lowerCasePaths: lowerCase,
+        includeExcluded: includeExcluded,
+      ),
+    );
+  }
+
+  /// 结构展示视图：返回直接子文件夹卡片、压缩包卡片与当前目录的直接图片。
+  ///
+  /// 子文件夹与压缩包卡片带第一张图片作为封面及图片数量。
+  static Future<List<ImageItem>> scanFolderEntries(
+    String folderPath,
+    SettingsProvider settings, {
+    bool includeExcluded = false,
+  }) async {
+    final excluded = _excludedSet(settings);
+    final lowerCase = Platform.isWindows;
+    if (Platform.isAndroid) {
+      return _androidScanFolderEntries(
+        folderPath,
+        excluded: excluded,
+        includeExcluded: includeExcluded,
+      );
+    }
+    return compute(
+      _scanFolderEntriesSync,
+      _ScanEntriesRequest(
+        folderPath: folderPath,
+        excludedPaths: excluded,
+        lowerCasePaths: lowerCase,
+        includeExcluded: includeExcluded,
+      ),
+    );
+  }
+
+  /// 扫描压缩包内的图片，返回虚拟路径条目
+  static Future<List<ImageItem>> scanArchiveFolder(
+    String archivePath,
+    SettingsProvider settings, {
+    bool includeExcluded = false,
+  }) async {
+    if (ArchiveService.missingToolFor(archivePath) != null) return const [];
+    final excluded = _excludedSet(settings);
+    final lowerCase = Platform.isWindows;
+    final entries = await ArchiveService.listImages(archivePath);
+    final items = <ImageItem>[];
+    for (final entry in entries) {
+      final virtualPath = ArchivePath.build(archivePath, entry.name);
+      if (!includeExcluded &&
+          _isExcludedPath(virtualPath, excluded, lowerCase)) {
+        continue;
+      }
+      items.add(
+        ImageItem(
+          name: _baseName(entry.name),
+          path: virtualPath,
+          size: entry.size,
+          modifiedAt: entry.modifiedAt,
+        ),
+      );
+    }
+    return items;
+  }
+
+  /// 统计文件夹内容（始终包含子文件夹，并过滤已排除图片）
+  static Future<FolderStats> scanFolderStats(
+    String folderPath,
+    SettingsProvider settings,
+  ) async {
+    final excluded = _excludedSet(settings);
+    if (Platform.isAndroid) {
+      return _androidScanFolderStats(folderPath, excluded: excluded);
+    }
+    return compute(
+      _scanFolderStatsSync,
+      _ScanStatsRequest(
+        folderPath: folderPath,
         excludedPaths: excluded,
         lowerCasePaths: Platform.isWindows,
       ),
     );
-    return items;
   }
-
-  /// 解析宽高比时最多读取的文件头字节数。
-  ///
-  /// JPEG 的尺寸在 SOF 段、PNG 在 IHDR、WebP 在 VP8X/VP8L 头，
-  /// 都位于文件很靠前的位置；256KB 足以覆盖体积较大的 EXIF/ICC 头。
-  static const int _headerReadLimit = 256 * 1024;
-
-  /// 头部解析失败时的回退上限。
-  ///
-  /// 少数图片的尺寸信息不在文件头附近，无法只靠文件头解析；
-  /// 仅在其体积不超过该上限时才退回整文件读取，
-  /// 避免为个别文件付出读取几十 MB 的代价。
-  static const int _wholeFileFallbackLimit = 8 * 1024 * 1024;
 
   /// 批量读取宽高比（宽/高），无法解析的项为 null。
   ///
-  /// 关键点：**读取文件这一步也在后台 isolate 里执行**。
-  /// 若先在主 isolate 读完全部字节再交给 [compute]，isolate 之间会
-  /// 完整拷贝一次数据——手机上一批 30 张原图会产生上百 MB 的无谓拷贝，
-  /// 这正是移动端加载明显慢于桌面的主要原因之一。
+  /// 支持普通文件路径与压缩包虚拟路径（`zip://...`）。
   static Future<List<double?>> readAspectRatios(List<String> paths) async {
     if (paths.isEmpty) return const [];
-    // 单 isolate 串行读取文件头，图片多时耗时较长。
-    // 拆成多个小块并行处理，显著缩短共享目录分页接口的响应时间。
+    final results = List<double?>.filled(paths.length, null);
+    final normalIndexes = <int>[];
+    final normalPaths = <String>[];
+    final archiveIndexes = <int>[];
+    final archivePaths = <String>[];
+    for (var i = 0; i < paths.length; i++) {
+      if (ArchivePath.isArchiveEntryPath(paths[i])) {
+        archiveIndexes.add(i);
+        archivePaths.add(paths[i]);
+      } else {
+        normalIndexes.add(i);
+        normalPaths.add(paths[i]);
+      }
+    }
+
+    if (normalPaths.isNotEmpty) {
+      final ratios = await _readNormalAspectRatios(normalPaths);
+      for (var i = 0; i < normalIndexes.length; i++) {
+        results[normalIndexes[i]] = ratios[i];
+      }
+    }
+    if (archivePaths.isNotEmpty) {
+      final ratios = await ArchiveService.readAspectRatios(archivePaths);
+      for (var i = 0; i < archiveIndexes.length; i++) {
+        results[archiveIndexes[i]] = ratios[i];
+      }
+    }
+    return results;
+  }
+
+  static Future<List<double?>> _readNormalAspectRatios(
+    List<String> paths,
+  ) async {
     const chunkSize = 150;
     if (paths.length <= chunkSize) {
-      return await compute(_parseAspectRatiosFromPaths, paths);
+      return compute(_parseAspectRatiosFromPaths, paths);
     }
     final chunks = <List<String>>[];
     for (var i = 0; i < paths.length; i += chunkSize) {
@@ -94,9 +192,13 @@ class ImageScanService {
     return [for (final chunk in results) ...chunk];
   }
 
+  /// 解析宽高比时最多读取的文件头字节数。
+  static const int _headerReadLimit = 256 * 1024;
+
+  /// 头部解析失败时的回退上限。
+  static const int _wholeFileFallbackLimit = 8 * 1024 * 1024;
+
   /// 后台 isolate 入口：逐张只读文件头并解析宽高比。
-  ///
-  /// 在单个 isolate 中串行处理，避免为每张图创建 isolate 的开销。
   static List<double?> _parseAspectRatiosFromPaths(List<String> paths) {
     final results = List<double?>.filled(paths.length, null);
     for (var i = 0; i < paths.length; i++) {
@@ -118,7 +220,6 @@ class ImageScanService {
 
       var ratio = _tryParseRatio(file, readLength);
 
-      // 头部不足以解析（尺寸信息不在文件头附近）时，对中小文件整读一次
       if (ratio == null && fileLength > readLength) {
         if (fileLength <= _wholeFileFallbackLimit) {
           ratio = _tryParseRatio(file, fileLength);
@@ -136,21 +237,9 @@ class ImageScanService {
     try {
       handle = file.openSync();
       final bytes = handle.readSync(length);
-
-      // PNG 先直接读 IHDR：image 包的 PngDecoder.startDecode 会一直扫描到
-      // IEND 才返回，只传文件头时体积较大的 PNG 会被判为数据不完整而返回
-      // null（瀑布流随即按正方形排版，表现为宽高比错误）。
-      final headerRatio = _readPngRatio(bytes);
-      if (headerRatio != null) return headerRatio;
-
-      final decoder = img.findDecoderForData(bytes);
-      final info = decoder?.startDecode(bytes);
-      if (info != null && info.height > 0) {
-        return info.width / info.height;
-      }
+      return parseAspectRatioFromBytes(bytes);
     } catch (_) {
     } finally {
-      // 无论成功与否都要关闭句柄，避免文件描述符泄漏
       try {
         handle?.closeSync();
       } catch (_) {}
@@ -158,92 +247,726 @@ class ImageScanService {
     return null;
   }
 
-  /// 直接从 PNG 的 IHDR 块读取宽高比。
-  ///
-  /// IHDR 固定为 PNG 的第一个块，宽高位于文件偏移 16~23 字节（大端），
-  /// 因此只需读取文件开头即可，无需读完整张图片。
-  static double? _readPngRatio(List<int> bytes) {
-    if (bytes.length < 24) return null;
-    const signature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-    for (var i = 0; i < signature.length; i++) {
-      if (bytes[i] != signature[i]) return null;
+  // ── Android 实现 ──
+
+  static Future<List<ImageItem>> _androidScanFolder(
+    String folderPath, {
+    required Set<String> excluded,
+    required bool recursive,
+    required bool expandArchives,
+    required bool includeExcluded,
+  }) async {
+    final lowerCase = Platform.isWindows;
+    final result = <String, ImageItem>{};
+    Future<void> addFromFolder(String path) async {
+      final images = await MediaStoreService.getFolderImages(path);
+      for (final item in images) {
+        if (!isSupportedImagePath(item.path)) continue;
+        if (!includeExcluded &&
+            _isExcludedPath(item.path, excluded, lowerCase)) {
+          continue;
+        }
+        result[item.path] = item;
+      }
     }
-    // 第一个块类型必须是 "IHDR"
-    if (bytes[12] != 0x49 ||
-        bytes[13] != 0x48 ||
-        bytes[14] != 0x44 ||
-        bytes[15] != 0x52) {
-      return null;
+
+    await addFromFolder(folderPath);
+    if (recursive) {
+      final albums = await MediaStoreService.getImageAlbums();
+      final prefix = _ensureTrailingSlash(folderPath);
+      final subPaths = <String>{};
+      for (final album in albums) {
+        final albumPath = _trimTrailingSlash(album.path);
+        if (albumPath == _trimTrailingSlash(folderPath)) continue;
+        if (albumPath.startsWith(prefix)) subPaths.add(albumPath);
+      }
+      for (final path in subPaths) {
+        await addFromFolder(path);
+      }
+      if (expandArchives) {
+        await _androidAddArchiveEntries(
+          folderPath,
+          recursive: true,
+          excluded: excluded,
+          includeExcluded: includeExcluded,
+          onImage: (item) => result[item.path] = item,
+        );
+      }
     }
-    final width =
-        (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
-    final height =
-        (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
-    if (width <= 0 || height <= 0) return null;
-    return width / height;
+    final items = result.values.toList()
+      ..sort((a, b) => compareFileNames(a.name, b.name));
+    return items;
+  }
+
+  static Future<List<ImageItem>> _androidScanFolderEntries(
+    String folderPath, {
+    required Set<String> excluded,
+    required bool includeExcluded,
+  }) async {
+    final lowerCase = Platform.isWindows;
+    final entries = <ImageItem>[];
+    bool visible(String path) =>
+        includeExcluded || !_isExcludedPath(path, excluded, lowerCase);
+
+    // 直接图片
+    final direct = await MediaStoreService.getFolderImages(folderPath);
+    final directImages = <ImageItem>[];
+    for (final item in direct) {
+      if (!isSupportedImagePath(item.path)) continue;
+      if (!visible(item.path)) continue;
+      directImages.add(item);
+    }
+    directImages.sort((a, b) => compareFileNames(a.name, b.name));
+    entries.addAll(directImages);
+
+    // 子文件夹：利用 MediaStore 相册路径按第一层子目录分组
+    final normalizedFolder = _trimTrailingSlash(folderPath);
+    final prefix = _ensureTrailingSlash(normalizedFolder);
+    final albums = await MediaStoreService.getImageAlbums();
+    final groups = <String, List<AlbumInfo>>{};
+    for (final album in albums) {
+      final albumPath = _trimTrailingSlash(album.path);
+      if (albumPath == normalizedFolder) continue;
+      if (!albumPath.startsWith(prefix)) continue;
+      final remainder = albumPath.substring(prefix.length);
+      if (remainder.isEmpty) continue;
+      final segment = remainder.split('/').first;
+      if (segment.isEmpty) continue;
+      groups.putIfAbsent(segment, () => []).add(album);
+    }
+    final folderEntries = <ImageItem>[];
+    for (final group in groups.entries) {
+      final groupPath = '$prefix${group.key}';
+      String? coverPath;
+      int count = 0;
+      for (final album in group.value) {
+        final images = await MediaStoreService.getFolderImages(album.path);
+        final visibleImages = [
+          for (final item in images)
+            if (isSupportedImagePath(item.path) && visible(item.path)) item,
+        ]..sort((a, b) => compareFileNames(a.name, b.name));
+        count += visibleImages.length;
+        if (coverPath == null && visibleImages.isNotEmpty) {
+          coverPath = visibleImages.first.path;
+        }
+      }
+      if (count == 0 || coverPath == null) continue;
+      folderEntries.add(
+        ImageItem(
+          name: group.key,
+          path: groupPath,
+          kind: ImageItemKind.folder,
+          coverPath: coverPath,
+          imageCount: count,
+        ),
+      );
+    }
+    folderEntries.sort((a, b) => compareFileNames(a.name, b.name));
+    entries.addAll(folderEntries);
+
+    // 压缩包（Android 目录可能受 Scoped Storage 限制，失败时忽略）
+    final archiveEntries = <ImageItem>[];
+    await _androidAddArchiveEntries(
+      folderPath,
+      recursive: false,
+      excluded: excluded,
+      includeExcluded: includeExcluded,
+      onImage: (_) {},
+      onArchive: archiveEntries.add,
+    );
+    archiveEntries.sort((a, b) => compareFileNames(a.name, b.name));
+    entries.addAll(archiveEntries);
+    return entries;
+  }
+
+  static Future<void> _androidAddArchiveEntries(
+    String folderPath, {
+    required bool recursive,
+    required Set<String> excluded,
+    required bool includeExcluded,
+    required void Function(ImageItem) onImage,
+    void Function(ImageItem)? onArchive,
+  }) async {
+    final lowerCase = Platform.isWindows;
+    final archiveFiles = <String>[];
+    try {
+      final dir = Directory(folderPath);
+      if (!await dir.exists()) return;
+      if (recursive) {
+        await for (final entity in dir.list(
+          recursive: true,
+          followLinks: false,
+        )) {
+          if (entity is File && isSupportedArchivePath(entity.path)) {
+            archiveFiles.add(entity.path);
+          }
+        }
+      } else {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is File && isSupportedArchivePath(entity.path)) {
+            archiveFiles.add(entity.path);
+          }
+        }
+      }
+    } catch (_) {
+      return;
+    }
+
+    for (final archivePath in archiveFiles) {
+      final entries = await ArchiveService.listImages(archivePath);
+      final visible = <ArchiveEntryInfo>[];
+      for (final entry in entries) {
+        final virtualPath = ArchivePath.build(archivePath, entry.name);
+        if (!includeExcluded &&
+            _isExcludedPath(virtualPath, excluded, lowerCase)) {
+          continue;
+        }
+        visible.add(entry);
+      }
+      if (visible.isEmpty) continue;
+      if (recursive) {
+        for (final entry in visible) {
+          final virtualPath = ArchivePath.build(archivePath, entry.name);
+          onImage(
+            ImageItem(
+              name: _baseName(entry.name),
+              path: virtualPath,
+              size: entry.size,
+              modifiedAt: entry.modifiedAt,
+            ),
+          );
+        }
+      } else if (onArchive != null) {
+        FileStat? stat;
+        try {
+          stat = await File(archivePath).stat();
+        } catch (_) {}
+        onArchive(
+          ImageItem(
+            name: _baseName(archivePath),
+            path: archivePath,
+            kind: ImageItemKind.archive,
+            coverPath: ArchivePath.build(archivePath, visible.first.name),
+            imageCount: visible.length,
+            size: stat?.type == FileSystemEntityType.file ? stat!.size : null,
+            modifiedAt: stat?.type == FileSystemEntityType.file
+                ? stat!.modified
+                : null,
+          ),
+        );
+      }
+    }
+  }
+
+  static Future<FolderStats> _androidScanFolderStats(
+    String folderPath, {
+    required Set<String> excluded,
+  }) async {
+    final lowerCase = Platform.isWindows;
+    final normalizedFolder = _trimTrailingSlash(folderPath);
+    final prefix = _ensureTrailingSlash(normalizedFolder);
+    final seenImages = <String>{};
+    final direct = await MediaStoreService.getFolderImages(folderPath);
+    for (final item in direct) {
+      if (!isSupportedImagePath(item.path)) continue;
+      if (_isExcludedPath(item.path, excluded, lowerCase)) continue;
+      seenImages.add(item.path);
+    }
+    final albums = await MediaStoreService.getImageAlbums();
+    final subDirs = <String>{};
+    for (final album in albums) {
+      final albumPath = _trimTrailingSlash(album.path);
+      if (albumPath == normalizedFolder) continue;
+      if (!albumPath.startsWith(prefix)) continue;
+      final remainder = albumPath.substring(prefix.length);
+      if (remainder.isEmpty) continue;
+      final segments = remainder.split('/');
+      var accumulated = prefix;
+      for (final segment in segments) {
+        accumulated = '$accumulated$segment';
+        subDirs.add(accumulated);
+        accumulated = '$accumulated/';
+      }
+      final images = await MediaStoreService.getFolderImages(album.path);
+      for (final item in images) {
+        if (!isSupportedImagePath(item.path)) continue;
+        if (_isExcludedPath(item.path, excluded, lowerCase)) continue;
+        seenImages.add(item.path);
+      }
+    }
+    // 压缩包内图片数量（目录可读时）
+    await _androidAddArchiveEntries(
+      folderPath,
+      recursive: true,
+      excluded: excluded,
+      includeExcluded: false,
+      onImage: (item) => seenImages.add(item.path),
+    );
+    return FolderStats(
+      imageCount: seenImages.length,
+      subfolderCount: subDirs.length,
+    );
+  }
+
+  // ── 通用辅助 ──
+
+  static Set<String> _excludedSet(SettingsProvider settings) {
+    return {
+      for (final path in settings.excludedPaths)
+        Platform.isWindows ? path.toLowerCase() : path,
+    };
+  }
+
+  static bool _isExcludedPath(
+    String path,
+    Set<String> excluded,
+    bool lowerCase,
+  ) {
+    if (excluded.isEmpty) return false;
+    return excluded.contains(lowerCase ? path.toLowerCase() : path);
+  }
+
+  static String _baseName(String path) {
+    final cleaned = path.replaceAll('\\', '/');
+    final index = cleaned.lastIndexOf('/');
+    return index >= 0 ? cleaned.substring(index + 1) : cleaned;
+  }
+
+  static String _trimTrailingSlash(String path) {
+    var result = path;
+    while (result.length > 1 && result.endsWith('/')) {
+      result = result.substring(0, result.length - 1);
+    }
+    return result;
+  }
+
+  static String _ensureTrailingSlash(String path) {
+    final trimmed = _trimTrailingSlash(path);
+    return trimmed.endsWith('/') ? trimmed : '$trimmed/';
   }
 }
 
-/// 后台扫描请求（[compute] 的参数需要可跨 isolate 传递）。
+// ── 桌面端后台 isolate 入口 ──
+
 class _ScanFolderRequest {
   final String folderPath;
   final bool recursive;
-
-  /// 已按平台大小写规则归一化后的排除路径
+  final bool expandArchives;
   final Set<String> excludedPaths;
-
-  /// 是否按小写比较路径（Windows 文件路径不区分大小写）
   final bool lowerCasePaths;
+  final bool includeExcluded;
 
   const _ScanFolderRequest({
     required this.folderPath,
     required this.recursive,
+    required this.expandArchives,
+    required this.excludedPaths,
+    required this.lowerCasePaths,
+    required this.includeExcluded,
+  });
+}
+
+class _ScanEntriesRequest {
+  final String folderPath;
+  final Set<String> excludedPaths;
+  final bool lowerCasePaths;
+  final bool includeExcluded;
+
+  const _ScanEntriesRequest({
+    required this.folderPath,
+    required this.excludedPaths,
+    required this.lowerCasePaths,
+    required this.includeExcluded,
+  });
+}
+
+class _ScanStatsRequest {
+  final String folderPath;
+  final Set<String> excludedPaths;
+  final bool lowerCasePaths;
+
+  const _ScanStatsRequest({
+    required this.folderPath,
     required this.excludedPaths,
     required this.lowerCasePaths,
   });
 }
 
-/// 后台 isolate 入口：同步列目录并读取每个文件的元数据。
-///
-/// 使用同步 API 是为了避免数万次 `await` 的调度开销；整个函数运行在
-/// 后台 isolate 中，不会阻塞 UI。
+bool _isExcluded(String path, Set<String> excluded, bool lowerCase) {
+  if (excluded.isEmpty) return false;
+  return excluded.contains(lowerCase ? path.toLowerCase() : path);
+}
+
+String _baseNameOf(String path) {
+  final cleaned = path.replaceAll('\\', '/');
+  final index = cleaned.lastIndexOf('/');
+  return index >= 0 ? cleaned.substring(index + 1) : cleaned;
+}
+
+/// 后台 isolate：扫描文件夹图片（可递归并展开压缩包）
 List<ImageItem> _scanFolderSync(_ScanFolderRequest request) {
-  final files = <File>[];
-  final dir = Directory(request.folderPath);
-  if (request.recursive) {
-    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
-      if (entity is File) files.add(entity);
+  final items = <ImageItem>[];
+  final seen = <String>{};
+  final root = Directory(request.folderPath);
+  if (!root.existsSync()) return items;
+
+  void addItem(ImageItem item) {
+    if (seen.add(item.path)) items.add(item);
+  }
+
+  void addArchiveImages(String archivePath, {DateTime? modifiedAt, int? size}) {
+    if (!request.includeExcluded &&
+        _isExcluded(
+          archivePath,
+          request.excludedPaths,
+          request.lowerCasePaths,
+        )) {
+      return;
     }
-  } else {
-    for (final entity in dir.listSync()) {
-      if (entity is File) files.add(entity);
+    final missingTool = ArchiveService.missingToolFor(archivePath);
+    if (missingTool != null) {
+      addItem(
+        ImageItem(
+          name: _baseNameOf(archivePath),
+          path: archivePath,
+          kind: ImageItemKind.archive,
+          archiveToolRequirement: missingTool,
+          modifiedAt: modifiedAt,
+          size: size,
+        ),
+      );
+      return;
+    }
+    final entries = ArchiveService.listEntriesSync(archivePath);
+    for (final entry in entries) {
+      final virtualPath = ArchivePath.build(archivePath, entry.name);
+      if (!request.includeExcluded &&
+          _isExcluded(
+            virtualPath,
+            request.excludedPaths,
+            request.lowerCasePaths,
+          )) {
+        continue;
+      }
+      addItem(
+        ImageItem(
+          name: _baseNameOf(entry.name),
+          path: virtualPath,
+          size: entry.size,
+          modifiedAt: entry.modifiedAt,
+        ),
+      );
     }
   }
 
-  final items = <ImageItem>[];
-  for (final file in files) {
-    final path = file.path;
-    if (!isSupportedImagePath(path)) continue;
-    final comparable = request.lowerCasePaths ? path.toLowerCase() : path;
-    if (request.excludedPaths.contains(comparable)) continue;
-    // 文件大小与修改时间在此读入，避免瀑布流卡片在 build 里同步读盘
-    DateTime? modifiedAt;
-    int? size;
+  void visitDirectory(String dirPath, bool recursive) {
+    List<FileSystemEntity> entities;
     try {
-      final stat = file.statSync();
-      modifiedAt = stat.modified;
-      size = stat.size;
+      entities = Directory(
+        dirPath,
+      ).listSync(recursive: false, followLinks: false);
     } catch (_) {
-      // 文件被占用/权限不足时忽略，对应信息显示为「未知」
+      return;
     }
-    items.add(
-      ImageItem(
-        name: path.split(Platform.pathSeparator).last,
-        path: path,
-        modifiedAt: modifiedAt,
-        size: size,
-      ),
+    entities.sort(
+      (a, b) => compareFileNames(_baseNameOf(a.path), _baseNameOf(b.path)),
     );
+    for (final entity in entities) {
+      if (entity is File) {
+        final path = entity.path;
+        if (isSupportedImagePath(path)) {
+          if (!request.includeExcluded &&
+              _isExcluded(
+                path,
+                request.excludedPaths,
+                request.lowerCasePaths,
+              )) {
+            continue;
+          }
+          DateTime? modifiedAt;
+          int? size;
+          try {
+            final stat = entity.statSync();
+            modifiedAt = stat.modified;
+            size = stat.size;
+          } catch (_) {}
+          addItem(
+            ImageItem(
+              name: _baseNameOf(path),
+              path: path,
+              modifiedAt: modifiedAt,
+              size: size,
+            ),
+          );
+        } else if (request.recursive &&
+            request.expandArchives &&
+            isSupportedArchivePath(path)) {
+          DateTime? modifiedAt;
+          int? size;
+          try {
+            final stat = entity.statSync();
+            modifiedAt = stat.modified;
+            size = stat.size;
+          } catch (_) {}
+          addArchiveImages(path, modifiedAt: modifiedAt, size: size);
+        }
+      } else if (entity is Directory && recursive) {
+        visitDirectory(entity.path, true);
+      }
+    }
   }
+
+  visitDirectory(request.folderPath, request.recursive);
   return items;
+}
+
+class _SubfolderSummary {
+  int imageCount = 0;
+  String? coverPath;
+}
+
+_SubfolderSummary _summarizeSubfolder(
+  String dirPath, {
+  required Set<String> excludedPaths,
+  required bool lowerCasePaths,
+  required bool includeExcluded,
+  Set<String>? visited,
+}) {
+  final summary = _SubfolderSummary();
+  final visitedDirs = visited ?? <String>{};
+  final comparableDir = lowerCasePaths ? dirPath.toLowerCase() : dirPath;
+  if (!visitedDirs.add(comparableDir)) return summary;
+
+  List<FileSystemEntity> entities;
+  try {
+    entities = Directory(
+      dirPath,
+    ).listSync(recursive: false, followLinks: false);
+  } catch (_) {
+    return summary;
+  }
+  entities.sort(
+    (a, b) => compareFileNames(_baseNameOf(a.path), _baseNameOf(b.path)),
+  );
+  for (final entity in entities) {
+    if (entity is File) {
+      final path = entity.path;
+      if (isSupportedImagePath(path)) {
+        if (!includeExcluded &&
+            _isExcluded(path, excludedPaths, lowerCasePaths)) {
+          continue;
+        }
+        summary.imageCount++;
+        summary.coverPath ??= path;
+      } else if (isSupportedArchivePath(path)) {
+        final entries = ArchiveService.listEntriesSync(path);
+        for (final entry in entries) {
+          final virtualPath = ArchivePath.build(path, entry.name);
+          if (!includeExcluded &&
+              _isExcluded(virtualPath, excludedPaths, lowerCasePaths)) {
+            continue;
+          }
+          summary.imageCount++;
+          summary.coverPath ??= virtualPath;
+        }
+      }
+    } else if (entity is Directory) {
+      final child = _summarizeSubfolder(
+        entity.path,
+        excludedPaths: excludedPaths,
+        lowerCasePaths: lowerCasePaths,
+        includeExcluded: includeExcluded,
+        visited: visitedDirs,
+      );
+      summary.imageCount += child.imageCount;
+      summary.coverPath ??= child.coverPath;
+    }
+  }
+  return summary;
+}
+
+/// 后台 isolate：扫描结构化展示条目（子文件夹 / 压缩包 / 直接图片）
+List<ImageItem> _scanFolderEntriesSync(_ScanEntriesRequest request) {
+  final result = <ImageItem>[];
+  final root = Directory(request.folderPath);
+  if (!root.existsSync()) return result;
+
+  List<FileSystemEntity> entities;
+  try {
+    entities = root.listSync(recursive: false, followLinks: false);
+  } catch (_) {
+    return result;
+  }
+  entities.sort(
+    (a, b) => compareFileNames(_baseNameOf(a.path), _baseNameOf(b.path)),
+  );
+
+  final folders = <ImageItem>[];
+  final archives = <ImageItem>[];
+  final images = <ImageItem>[];
+
+  for (final entity in entities) {
+    final path = entity.path;
+    if (entity is Directory) {
+      final summary = _summarizeSubfolder(
+        path,
+        excludedPaths: request.excludedPaths,
+        lowerCasePaths: request.lowerCasePaths,
+        includeExcluded: request.includeExcluded,
+      );
+      if (summary.imageCount == 0 || summary.coverPath == null) continue;
+      DateTime? modifiedAt;
+      try {
+        modifiedAt = entity.statSync().modified;
+      } catch (_) {}
+      folders.add(
+        ImageItem(
+          name: _baseNameOf(path),
+          path: path,
+          kind: ImageItemKind.folder,
+          coverPath: summary.coverPath,
+          imageCount: summary.imageCount,
+          modifiedAt: modifiedAt,
+        ),
+      );
+    } else if (entity is File) {
+      if (isSupportedImagePath(path)) {
+        if (!request.includeExcluded &&
+            _isExcluded(path, request.excludedPaths, request.lowerCasePaths)) {
+          continue;
+        }
+        DateTime? modifiedAt;
+        int? size;
+        try {
+          final stat = entity.statSync();
+          modifiedAt = stat.modified;
+          size = stat.size;
+        } catch (_) {}
+        images.add(
+          ImageItem(
+            name: _baseNameOf(path),
+            path: path,
+            modifiedAt: modifiedAt,
+            size: size,
+          ),
+        );
+      } else if (isSupportedArchivePath(path)) {
+        if (!request.includeExcluded &&
+            _isExcluded(path, request.excludedPaths, request.lowerCasePaths)) {
+          continue;
+        }
+        DateTime? modifiedAt;
+        int? size;
+        try {
+          final stat = entity.statSync();
+          modifiedAt = stat.modified;
+          size = stat.size;
+        } catch (_) {}
+        final missingTool = ArchiveService.missingToolFor(path);
+        if (missingTool != null) {
+          archives.add(
+            ImageItem(
+              name: _baseNameOf(path),
+              path: path,
+              kind: ImageItemKind.archive,
+              archiveToolRequirement: missingTool,
+              modifiedAt: modifiedAt,
+              size: size,
+            ),
+          );
+          continue;
+        }
+        final entries = ArchiveService.listEntriesSync(path);
+        final visible = [
+          for (final entry in entries)
+            if (request.includeExcluded ||
+                !_isExcluded(
+                  ArchivePath.build(path, entry.name),
+                  request.excludedPaths,
+                  request.lowerCasePaths,
+                ))
+              entry,
+        ];
+        if (visible.isEmpty) continue;
+        archives.add(
+          ImageItem(
+            name: _baseNameOf(path),
+            path: path,
+            kind: ImageItemKind.archive,
+            coverPath: ArchivePath.build(path, visible.first.name),
+            imageCount: visible.length,
+            modifiedAt: modifiedAt,
+            size: size,
+          ),
+        );
+      }
+    }
+  }
+
+  result.addAll(folders);
+  result.addAll(archives);
+  result.addAll(images);
+  return result;
+}
+
+/// 后台 isolate：统计文件夹内容（始终包含子文件夹与压缩包）
+FolderStats _scanFolderStatsSync(_ScanStatsRequest request) {
+  var imageCount = 0;
+  var subfolderCount = 0;
+  final visited = <String>{};
+
+  void walk(String dirPath) {
+    final comparable = request.lowerCasePaths ? dirPath.toLowerCase() : dirPath;
+    if (!visited.add(comparable)) return;
+    List<FileSystemEntity> entities;
+    try {
+      entities = Directory(
+        dirPath,
+      ).listSync(recursive: false, followLinks: false);
+    } catch (_) {
+      return;
+    }
+    for (final entity in entities) {
+      if (entity is Directory) {
+        subfolderCount++;
+        walk(entity.path);
+      } else if (entity is File) {
+        final path = entity.path;
+        if (isSupportedImagePath(path)) {
+          if (_isExcluded(
+            path,
+            request.excludedPaths,
+            request.lowerCasePaths,
+          )) {
+            continue;
+          }
+          imageCount++;
+        } else if (isSupportedArchivePath(path)) {
+          if (_isExcluded(
+            path,
+            request.excludedPaths,
+            request.lowerCasePaths,
+          )) {
+            continue;
+          }
+          if (ArchiveService.missingToolFor(path) != null) continue;
+          final entries = ArchiveService.listEntriesSync(path);
+          for (final entry in entries) {
+            final virtualPath = ArchivePath.build(path, entry.name);
+            if (_isExcluded(
+              virtualPath,
+              request.excludedPaths,
+              request.lowerCasePaths,
+            )) {
+              continue;
+            }
+            imageCount++;
+          }
+        }
+      }
+    }
+  }
+
+  walk(request.folderPath);
+  return FolderStats(imageCount: imageCount, subfolderCount: subfolderCount);
 }

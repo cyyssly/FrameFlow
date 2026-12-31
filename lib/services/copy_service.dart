@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
@@ -7,9 +8,11 @@ import 'package:provider/provider.dart';
 import 'package:frame_flow/l10n/app_localizations.dart';
 import 'package:frame_flow/models/image_item.dart';
 import 'package:frame_flow/providers/settings_provider.dart';
+import 'package:frame_flow/services/archive_service.dart';
 import 'package:frame_flow/services/directory_picker_service.dart';
 import 'package:frame_flow/services/lan_client_service.dart';
 import 'package:frame_flow/services/media_store_service.dart';
+import 'package:frame_flow/utils/archive_path.dart';
 
 /// 复用上次复制目录弹窗中的选择
 enum _CopyDestinationChoice { cancel, change, useLast }
@@ -283,24 +286,17 @@ class CopyService {
     return name;
   }
 
-  /// 下载单张远端图片并写入目标目录，成功返回 true。
+  /// 把内存中的图片字节写入目标目录，成功返回 true。
   ///
-  /// [overwrite] 为 true 时覆盖目标目录中的同名文件；
-  /// 为 false 时调用方应已确认目标不存在同名文件。
-  static Future<bool> copyRemoteImage(
-    ImageItem item,
+  /// Android 的 SAF 只接受本地文件路径：先写临时文件再交给系统复制；
+  /// 桌面端直接写入目标目录。
+  static Future<bool> writeBytesToDestination(
+    String name,
+    List<int> bytes,
     String destination, {
     bool overwrite = false,
   }) async {
-    final url = item.remoteUrl;
-    if (url == null || url.isEmpty) return false;
-    final bytes = await LanClientService.instance.fetchBytes(url);
-    if (bytes == null) return false;
-
-    final name = fileNameFor(item);
-
     if (Platform.isAndroid) {
-      // SAF 只接受本地文件：先写入临时目录，再交给系统复制到目标目录
       Directory? tempDir;
       try {
         final root = await getTemporaryDirectory();
@@ -332,5 +328,52 @@ class CopyService {
     } catch (_) {
       return false;
     }
+  }
+
+  /// 把压缩包内图片解压写入目标目录，成功返回 true。
+  ///
+  /// 压缩包内条目没有独立文件路径，无法直接交给文件复制接口，
+  /// 因此按需读出条目字节后走统一的字节写入流程。
+  static Future<bool> copyArchiveEntry(
+    ImageItem item,
+    String destination, {
+    String? displayName,
+    bool overwrite = false,
+  }) async {
+    final parts = ArchivePath.parse(item.path);
+    if (parts == null) return false;
+    final Uint8List? bytes = await ArchiveService.readEntryBytes(
+      parts.archivePath,
+      parts.entryName,
+    );
+    if (bytes == null || bytes.isEmpty) return false;
+    final name = displayName ?? fileNameFor(item);
+    return writeBytesToDestination(
+      name,
+      bytes,
+      destination,
+      overwrite: overwrite,
+    );
+  }
+
+  /// 下载单张远端图片并写入目标目录，成功返回 true。
+  ///
+  /// [overwrite] 为 true 时覆盖目标目录中的同名文件；
+  /// 为 false 时调用方应已确认目标不存在同名文件。
+  static Future<bool> copyRemoteImage(
+    ImageItem item,
+    String destination, {
+    bool overwrite = false,
+  }) async {
+    final url = item.remoteUrl;
+    if (url == null || url.isEmpty) return false;
+    final bytes = await LanClientService.instance.fetchBytes(url);
+    if (bytes == null) return false;
+    return writeBytesToDestination(
+      fileNameFor(item),
+      bytes,
+      destination,
+      overwrite: overwrite,
+    );
   }
 }

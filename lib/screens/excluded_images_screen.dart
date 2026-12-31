@@ -8,9 +8,11 @@ import 'package:frame_flow/providers/settings_provider.dart';
 import 'package:frame_flow/services/copy_service.dart';
 import 'package:frame_flow/services/directory_picker_service.dart';
 import 'package:frame_flow/services/fullscreen_service.dart';
+import 'package:frame_flow/services/image_formats.dart';
 import 'package:frame_flow/services/image_scan_service.dart';
 import 'package:frame_flow/services/media_store_service.dart';
 import 'package:frame_flow/widgets/masonry_image_grid.dart';
+import 'package:frame_flow/utils/archive_path.dart';
 import 'package:frame_flow/l10n/app_localizations.dart';
 
 class ExcludedImagesScreen extends StatefulWidget {
@@ -84,6 +86,18 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
     final seen = <String>{};
     for (final path in source) {
       if (!seen.add(path)) continue;
+      if (ArchivePath.isArchiveEntryPath(path)) {
+        items.add(
+          ImageItem(
+            name: ArchivePath.displayName(path),
+            path: path,
+            size: null,
+          ),
+        );
+        continue;
+      }
+      // 无法读取内容的压缩包会以压缩包自身路径作为排除标记，不属于图片
+      if (isSupportedArchivePath(path)) continue;
       final file = File(path);
       if (file.existsSync()) {
         items.add(
@@ -136,7 +150,7 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
             final item = batch[i];
             final index = indexByPath[item.path];
             if (index == null) continue;
-            final updated = ImageItem(
+            final updated = item.copyWith(
               name: item.name,
               path: item.path,
               aspectRatio: ratio,
@@ -169,6 +183,10 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
   }
 
   Future<void> _deleteImage(ImageItem item) async {
+    if (item.isArchiveEntry) {
+      _showSnack(AppLocalizations.of(context).archiveEntryDeleteUnsupported);
+      return;
+    }
     final ok = await MediaStoreService.deleteToTrash([item.path]);
     if (!mounted) return;
     if (!ok) {
@@ -182,6 +200,10 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
   }
 
   Future<void> _moveImage(ImageItem item) async {
+    if (item.isArchiveEntry) {
+      _showSnack(AppLocalizations.of(context).archiveEntryMoveUnsupported);
+      return;
+    }
     // Android 用 SAF 选择可写目录（tree uri），其他平台用 FilePicker 选择路径
     final result = await _pickDestination();
     if (result == null) return;
@@ -228,9 +250,18 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
       batch: false,
     );
     if (!mounted || plan.cancelled || plan.skip.contains(name)) return;
-    final ok = await MediaStoreService.copyFiles(result, [
-      item.path,
-    ], overwriteNames: plan.replace);
+    final ok = item.isArchiveEntry
+        ? await CopyService.copyArchiveEntry(
+            item,
+            result,
+            displayName: name,
+            overwrite: plan.replace.contains(name),
+          )
+        : await MediaStoreService.copyFiles(
+            result,
+            [item.path],
+            overwriteNames: plan.replace,
+          );
     if (!mounted) return;
     if (ok) {
       _showSnack(loc.copySuccess);
@@ -260,7 +291,13 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
 
   Future<void> _deleteAll() async {
     final paths = _excludedItems.map((e) => e.path).toList();
-    final ok = await MediaStoreService.deleteToTrash(paths);
+    final realPaths = [
+      for (final path in paths)
+        if (!ArchivePath.isArchiveEntryPath(path)) path,
+    ];
+    final ok = realPaths.isEmpty
+        ? true
+        : await MediaStoreService.deleteToTrash(realPaths);
     if (!mounted) return;
     if (!ok) {
       _showSnack(AppLocalizations.of(context).deleteFailed);
@@ -273,12 +310,21 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
   }
 
   Future<void> _moveAll() async {
+    final loc = AppLocalizations.of(context);
+    final items = List<ImageItem>.from(_excludedItems);
+    // 压缩包内图片没有独立文件路径，不能参与批量移动；全部都是时直接提示。
+    final movable = [
+      for (final item in items)
+        if (!item.isArchiveEntry) item,
+    ];
+    if (movable.isEmpty) {
+      _showSnack(loc.archiveEntryMoveUnsupported);
+      return;
+    }
     final result = await _pickDestination();
     if (result == null) return;
     if (!mounted) return;
-    final items = List<ImageItem>.from(_excludedItems);
-    final loc = AppLocalizations.of(context);
-    final names = [for (final item in items) item.name];
+    final names = [for (final item in movable) item.name];
     final existing = await MediaStoreService.existingNames(
       result,
       names.toSet(),
@@ -293,8 +339,8 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
     );
     if (!mounted || plan.cancelled) return;
     final moving = [
-      for (var i = 0; i < items.length; i++)
-        if (!plan.skip.contains(names[i])) items[i],
+      for (var i = 0; i < movable.length; i++)
+        if (!plan.skip.contains(names[i])) movable[i],
     ];
     if (moving.isEmpty) return;
     final ok = await MediaStoreService.moveFiles(result, [
@@ -340,9 +386,29 @@ class _ExcludedImagesScreenState extends State<ExcludedImagesScreen> {
         if (!plan.skip.contains(names[i])) items[i],
     ];
     if (copying.isEmpty) return;
-    final ok = await MediaStoreService.copyFiles(result, [
-      for (final item in copying) item.path,
-    ], overwriteNames: plan.replace);
+    final realItems = [
+      for (final item in copying)
+        if (!item.isArchiveEntry) item,
+    ];
+    final archiveItems = [
+      for (final item in copying)
+        if (item.isArchiveEntry) item,
+    ];
+    var ok = true;
+    if (realItems.isNotEmpty) {
+      ok = await MediaStoreService.copyFiles(result, [
+        for (final item in realItems) item.path,
+      ], overwriteNames: plan.replace);
+    }
+    for (final item in archiveItems) {
+      final copied = await CopyService.copyArchiveEntry(
+        item,
+        result,
+        displayName: item.name,
+        overwrite: plan.replace.contains(item.name),
+      );
+      if (!copied) ok = false;
+    }
     if (!mounted) return;
     if (ok) {
       _showSnack(loc.copiedAllTo);

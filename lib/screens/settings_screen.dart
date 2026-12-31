@@ -204,6 +204,23 @@ class SettingsScreen extends StatelessWidget {
           Consumer<SettingsProvider>(
             builder: (context, settings, child) => Column(
               children: [
+                _buildDropdownSetting(
+                  context,
+                  AppLocalizations.of(context).fileDisplayMode,
+                  [
+                    (
+                      AppLocalizations.of(context).fileDisplayModeStructure,
+                      FileDisplayMode.folderStructure,
+                    ),
+                    (
+                      AppLocalizations.of(context).fileDisplayModeFlat,
+                      FileDisplayMode.flat,
+                    ),
+                  ],
+                  settings.fileDisplayMode,
+                  (value) => settings.setFileDisplayMode(value),
+                  subtitle: AppLocalizations.of(context).fileDisplayModeDesc,
+                ),
                 _buildSwitchSetting(
                   context,
                   AppLocalizations.of(context).recursiveScan,

@@ -162,7 +162,9 @@ class MediaStoreService {
 Add-Type -AssemblyName Microsoft.VisualBasic
 \$paths = @(${paths.map((p) => "'${p.replaceAll("'", "''")}'").join(', ')})
 foreach (\$p in \$paths) {
-  if (Test-Path \$p) {
+  if (Test-Path \$p -PathType Container) {
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(\$p, 'OnlyErrorDialogs', 'SendToRecycleBin')
+  } elseif (Test-Path \$p) {
     [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(\$p, 'OnlyErrorDialogs', 'SendToRecycleBin')
   }
 }
@@ -185,6 +187,11 @@ foreach (\$p in \$paths) {
     var allOk = true;
     for (final path in paths) {
       try {
+        final dir = Directory(path);
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+          continue;
+        }
         final file = File(path);
         if (await file.exists()) {
           await file.delete();

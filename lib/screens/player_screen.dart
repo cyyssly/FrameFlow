@@ -18,6 +18,9 @@ import 'package:frame_flow/services/lan_client_service.dart';
 import 'package:frame_flow/services/fullscreen_service.dart';
 import 'package:frame_flow/services/media_store_service.dart';
 import 'package:frame_flow/utils/local_file_image.dart';
+import 'package:frame_flow/utils/archive_path.dart';
+import 'package:frame_flow/utils/archive_entry_image.dart';
+import 'package:frame_flow/services/archive_service.dart';
 import 'package:frame_flow/utils/rotated_fit.dart';
 import 'package:vector_math/vector_math_64.dart' as vector;
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -544,6 +547,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (currentImage.isRemote) return true;
 
     if (action == DeleteAction.delete) {
+      if (currentImage.isArchiveEntry) {
+        if (mounted) {
+          _showDeleteNotification(
+            AppLocalizations.of(context).archiveEntryDeleteUnsupported,
+          );
+        }
+        return true;
+      }
       // 实际删除文件：移入系统回收站，误删后还能找回
       // （Android 走 MediaStore 回收站，Windows 走回收站，其他平台直接删除）
       final deleted = await MediaStoreService.deleteToTrash([
@@ -1262,6 +1273,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final ImageProvider provider =
         item.isRemote && url != null && url.isNotEmpty
         ? NetworkImage(url)
+        : item.isArchiveEntry
+        ? ArchiveEntryImage.fromVirtualPath(item.path)
         // 带上修改时间/大小，文件被同名替换后不会命中旧解码缓存
         : LocalFileImage(File(item.path));
     final settings = Provider.of<SettingsProvider>(context, listen: false);
@@ -1587,7 +1600,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     final cached = _fileSizeCache[item.path];
     if (cached != null) return cached;
-    unawaited(_loadImageMeta(item.path));
+    unawaited(_loadImageMeta(item));
     return '…';
   }
 
@@ -1601,14 +1614,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     final cached = _resolutionCache[item.path];
     if (cached != null) return cached;
-    unawaited(_loadImageMeta(item.path));
+    unawaited(_loadImageMeta(item));
     return '…';
   }
 
   /// 只在磁盘上读取一次文件大小与图片分辨率，结果缓存起来。
   ///
   /// 解码放在后台 isolate（[compute]）中执行，避免阻塞手势帧。
-  Future<void> _loadImageMeta(String path) async {
+  Future<void> _loadImageMeta(ImageItem item) async {
+    final path = item.path;
     if (_metaLoading.contains(path)) return;
     if (_fileSizeCache.containsKey(path) &&
         _resolutionCache.containsKey(path)) {
@@ -1617,9 +1631,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _metaLoading.add(path);
     final unknownText = AppLocalizations.of(context).unknown;
     try {
-      final file = File(path);
-      final sizeText = await _formatFileSize(file, unknownText);
-      final resolutionText = await _decodeResolution(file, unknownText);
+      String sizeText;
+      String resolutionText;
+      if (item.isArchiveEntry) {
+        final parts = ArchivePath.parse(path);
+        final bytes = parts == null
+            ? null
+            : await ArchiveService.readEntryBytes(
+                parts.archivePath,
+                parts.entryName,
+              );
+        sizeText = bytes == null ? unknownText : _formatSize(bytes.length);
+        if (bytes == null) {
+          resolutionText = unknownText;
+        } else {
+          final size = await compute(_decodeImageSize, bytes);
+          resolutionText = size == null
+              ? unknownText
+              : '${size.width} x ${size.height}';
+        }
+      } else {
+        final file = File(path);
+        sizeText = await _formatFileSize(file, unknownText);
+        resolutionText = await _decodeResolution(file, unknownText);
+      }
       if (!mounted) return;
       setState(() {
         _fileSizeCache[path] = sizeText;

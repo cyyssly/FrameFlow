@@ -17,7 +17,9 @@ import 'package:frame_flow/screens/remote_browser_screen.dart';
 import 'package:frame_flow/services/directory_picker_service.dart';
 import 'package:frame_flow/services/image_scan_service.dart';
 import 'package:frame_flow/services/media_store_service.dart';
+import 'package:frame_flow/services/archive_service.dart';
 import 'package:frame_flow/utils/local_file_image.dart';
+import 'package:frame_flow/utils/archive_path.dart';
 import 'package:frame_flow/l10n/app_localizations.dart';
 
 class FolderSelectionScreen extends StatefulWidget {
@@ -574,70 +576,16 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
     );
 
     try {
-      const supportedExtensions = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'};
-
-      int imageCount = 0;
-      int subfolderCount = 0;
-
-      // 副标题显示的是可播放的文件数量，需要剔除已排除的图片
-      final excluded = {
-        for (final path in settingsProvider.excludedPaths)
-          Platform.isWindows ? path.toLowerCase() : path,
-      };
-      bool isExcluded(String path) =>
-          excluded.contains(Platform.isWindows ? path.toLowerCase() : path);
-
-      if (Platform.isAndroid) {
-        // Android 端通过 MediaStore 查询（绕过 Scoped Storage 限制）
-        final images = await MediaStoreService.getFolderImages(folderPath);
-        for (final item in images) {
-          if (isExcluded(item.path)) continue;
-          final dotIndex = item.path.lastIndexOf('.');
-          if (dotIndex != -1) {
-            final ext = item.path.toLowerCase().substring(dotIndex + 1);
-            if (supportedExtensions.contains(ext)) {
-              imageCount++;
-            }
-          }
-        }
-      } else if (settingsProvider.recursiveScan) {
-        final dir = Directory(folderPath);
-        await for (var entity in dir.list(recursive: true)) {
-          if (entity is File) {
-            if (isExcluded(entity.path)) continue;
-            final dotIndex = entity.path.lastIndexOf('.');
-            if (dotIndex != -1) {
-              final ext = entity.path.toLowerCase().substring(dotIndex + 1);
-              if (supportedExtensions.contains(ext)) {
-                imageCount++;
-              }
-            }
-          } else if (entity is Directory) {
-            subfolderCount++;
-          }
-        }
-      } else {
-        final dir = Directory(folderPath);
-        final entities = await dir.list().toList();
-        for (var entity in entities) {
-          if (entity is File) {
-            if (isExcluded(entity.path)) continue;
-            final dotIndex = entity.path.lastIndexOf('.');
-            if (dotIndex != -1) {
-              final ext = entity.path.toLowerCase().substring(dotIndex + 1);
-              if (supportedExtensions.contains(ext)) {
-                imageCount++;
-              }
-            }
-          }
-        }
-      }
-
+      // 添加文件夹时一律包含子文件夹，统计也不再受播放设置影响
+      final stats = await ImageScanService.scanFolderStats(
+        folderPath,
+        settingsProvider,
+      );
       if (!mounted) return;
       setState(() {
         _folderStats[folderPath] = {
-          'imageCount': imageCount,
-          'subfolderCount': subfolderCount,
+          'imageCount': stats.imageCount,
+          'subfolderCount': stats.subfolderCount,
         };
         _scanningFolders.remove(folderPath);
       });
@@ -752,11 +700,6 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
 
   /// 构建文件夹统计信息的 widget（同名条目会把各路径的数量相加）
   Widget _buildFolderStats(_LocalFolderGroup group) {
-    final settingsProvider = Provider.of<SettingsProvider>(
-      context,
-      listen: false,
-    );
-
     if (group.paths.any(_scanningFolders.contains)) {
       return const SizedBox(
         width: 16,
@@ -779,14 +722,11 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
       return const SizedBox.shrink();
     }
 
-    String countText;
-    if (settingsProvider.recursiveScan && subfolderCount > 0) {
-      countText = AppLocalizations.of(
-        context,
-      ).folderContentCount(subfolderCount, imageCount);
-    } else {
-      countText = AppLocalizations.of(context).filesCount(imageCount);
-    }
+    final countText = subfolderCount > 0
+        ? AppLocalizations.of(
+            context,
+          ).folderContentCount(subfolderCount, imageCount)
+        : AppLocalizations.of(context).filesCount(imageCount);
 
     return Text(
       countText,
@@ -1213,10 +1153,13 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
     final displayNames = <String, String>{};
     final seen = <String>{};
     for (final path in settings.excludedPaths) {
-      if (!File(path).existsSync()) continue;
+      final archiveParts = ArchivePath.parse(path);
+      if (archiveParts == null && !File(path).existsSync()) continue;
       // 同一张图片可能因历史数据被重复记录，只统计一次
       if (!seen.add(path)) continue;
-      final parent = _normalizeFolderPath(File(path).parent.path);
+      final parent = archiveParts != null
+          ? _normalizeFolderPath(archiveParts.archivePath)
+          : _normalizeFolderPath(File(path).parent.path);
       // 手机端只按最后一级目录名归组：同名目录即使路径不同也视为同一目录，
       // 名称仅大小写不同也视为同名，避免出现多行同名但内容不同的分组
       final name = _getLastPathSegment(parent);
@@ -1309,19 +1252,32 @@ class _FolderSelectionScreenState extends State<FolderSelectionScreen>
   /// 删除某个文件夹下全部已排除文件（移入回收站）
   Future<void> _deleteExcludedGroup(List<String> paths) async {
     final loc = AppLocalizations.of(context);
-    final ok = await MediaStoreService.deleteToTrash(paths);
-    if (!mounted) return;
-    if (!ok) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(loc.deleteFailed), backgroundColor: Colors.red),
-      );
-      return;
+    // 压缩包内的虚拟路径无法单独删除，忽略它们只删除真实文件
+    final realPaths = [
+      for (final path in paths)
+        if (!ArchivePath.isArchiveEntryPath(path)) path,
+    ];
+    if (realPaths.isNotEmpty) {
+      final ok = await MediaStoreService.deleteToTrash(realPaths);
+      if (!mounted) return;
+      if (!ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(loc.deleteFailed),
+            backgroundColor: Colors.red,
+          ),
+        );
+        return;
+      }
     }
+    if (!mounted) return;
     final settings = Provider.of<SettingsProvider>(context, listen: false);
     settings.removeExcludedPaths(paths);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(loc.deletedAllToTrash)));
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(loc.deletedAllToTrash)));
+    }
   }
 
   Future<void> _scanImages() async {
@@ -2221,7 +2177,15 @@ class _ThumbnailImageState extends State<_ThumbnailImage> {
     try {
       // 优先使用原生端返回的 content:// URI 或文件路径
       if (requestThumbnailPath != null && requestThumbnailPath.isNotEmpty) {
-        if (requestThumbnailPath.startsWith('content://')) {
+        if (ArchivePath.isArchiveEntryPath(requestThumbnailPath)) {
+          final parts = ArchivePath.parse(requestThumbnailPath);
+          if (parts != null) {
+            bytes = await ArchiveService.readEntryBytes(
+              parts.archivePath,
+              parts.entryName,
+            );
+          }
+        } else if (requestThumbnailPath.startsWith('content://')) {
           // 通过 MethodChannel 读取 content:// URI
           bytes = await MediaStoreService.readImageBytes(requestThumbnailPath);
         } else {
@@ -2257,6 +2221,11 @@ class _ThumbnailImageState extends State<_ThumbnailImage> {
     String folderPath,
     List<String> excludedPaths,
   ) async {
+    if (ArchivePath.isArchiveEntryPath(folderPath)) {
+      final parts = ArchivePath.parse(folderPath);
+      if (parts == null) return null;
+      return ArchiveService.readEntryBytes(parts.archivePath, parts.entryName);
+    }
     final excluded = {
       for (final path in excludedPaths)
         Platform.isWindows ? path.toLowerCase() : path,

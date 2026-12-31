@@ -223,12 +223,73 @@ class AppLocalizations {
     '遠端排除失敗，請確認共享終端已開啟該功能',
   );
   String get filesAndDirs => _t('文件管理', 'File Management', '文件管理');
-  String get recursiveScan => _t('包含子文件夹', 'Include Subfolders', '包含子文件夾');
-  String get recursiveScanDesc => _t(
-    '开启后连子文件夹里的图片一起播放',
-    'Play images from subfolders too',
-    '開啟後連子文件夾裡的圖片一起播放',
+  String get fileDisplayMode => _t('文件展示方式', 'Display Mode', '檔案展示方式');
+  String get fileDisplayModeStructure =>
+      _t('按子文件夹结构展示', 'Subfolder Structure', '按子文件夾結構展示');
+  String get fileDisplayModeFlat => _t('全部平铺展示', 'Flat View', '全部平鋪展示');
+  String get fileDisplayModeDesc => _t(
+    '按子文件夹结构展示：子文件夹与压缩包以卡片形式显示；全部平铺展示：所有子文件夹中的图片平铺在一起',
+    'Subfolder Structure shows subfolders and archives as cards; Flat View shows all images from subfolders together',
+    '按子文件夾結構展示：子文件夾與壓縮包以卡片形式顯示；全部平鋪展示：所有子文件夾中的圖片平鋪在一起',
   );
+  String get recursiveScan =>
+      _t('播放时包含子文件夹', 'Include Subfolders When Playing', '播放時包含子文件夾');
+  String get recursiveScanDesc => _t(
+    '仅影响播放：开启后播放文件夹时包含子文件夹中的图片；浏览与添加文件夹始终包含子文件夹',
+    'Playback only: include images in subfolders when playing a folder; browsing and adding folders always include subfolders',
+    '僅影響播放：開啟後播放文件夾時包含子文件夾中的圖片；瀏覽與添加文件夾始終包含子文件夾',
+  );
+  String get confirmDeleteFolderTitle =>
+      _t('确认删除文件夹', 'Delete Folder', '確認刪除文件夾');
+  String confirmDeleteFolderMessage(String name) => _t(
+    '确定要删除子文件夹「$name」及其中的所有图片吗？',
+    'Delete subfolder "$name" and all images inside?',
+    '確定要刪除子文件夾「$name」及其中的所有圖片嗎？',
+  );
+  String get confirmDeleteArchiveTitle =>
+      _t('确认删除压缩包', 'Delete Archive', '確認刪除壓縮包');
+  String confirmDeleteArchiveMessage(String name) =>
+      _t('确定要删除压缩包「$name」吗？', 'Delete archive "$name"?', '確定要刪除壓縮包「$name」嗎？');
+  String get subfolderExcluded => _t('文件夹已排除播放', 'Folder excluded', '文件夾已排除播放');
+  String get subfolderDeleted => _t('文件夹已删除', 'Folder deleted', '文件夾已刪除');
+  String get archiveExcluded => _t('压缩包已排除播放', 'Archive excluded', '壓縮包已排除播放');
+  String get archiveDeleted => _t('压缩包已删除', 'Archive deleted', '壓縮包已刪除');
+  String get archiveEntryDeleteUnsupported => _t(
+    '压缩包内图片不支持单独删除',
+    'Images inside archives cannot be deleted individually',
+    '壓縮包內圖片不支持單獨刪除',
+  );
+  String get archiveEntryMoveUnsupported => _t(
+    '压缩包内图片不支持单独移动',
+    'Images inside archives cannot be moved individually',
+    '壓縮包內圖片不支持單獨移動',
+  );
+  String get archiveNeedsWinRar => _t(
+    '必须在本机安装 WinRAR 才能解压该文件',
+    'WinRAR must be installed to open this file',
+    '必須在本機安裝 WinRAR 才能解壓該檔案',
+  );
+  String get archiveNeeds7Zip => _t(
+    '必须在本机安装 7-Zip 才能解压该文件',
+    '7-Zip must be installed to open this file',
+    '必須在本機安裝 7-Zip 才能解壓該檔案',
+  );
+  String get archiveNeedsWinRarOr7Zip => _t(
+    '必须在本机安装 WinRAR 或 7-Zip 才能解压该文件',
+    'WinRAR or 7-Zip must be installed to open this file',
+    '必須在本機安裝 WinRAR 或 7-Zip 才能解壓該檔案',
+  );
+  String archiveToolRequirementText(String? requirement) {
+    switch (requirement) {
+      case '7zip':
+        return archiveNeeds7Zip;
+      case 'winrar':
+        return archiveNeedsWinRar;
+      default:
+        return archiveNeedsWinRarOr7Zip;
+    }
+  }
+
   String get browseLayout => _t('浏览格式', 'Browse Layout', '瀏覽格式');
   String get browseLayoutMasonry => _t('瀑布流', 'Masonry', '瀑布流');
   String get browseLayoutSquare => _t('正方形', 'Square', '正方形');

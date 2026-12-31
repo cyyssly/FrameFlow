@@ -364,7 +364,7 @@ class SlideProvider extends ChangeNotifier {
   static int _sizeOf(ImageItem item) {
     final known = item.size;
     if (known != null) return known;
-    if (item.path.isEmpty) return 0;
+    if (item.path.isEmpty || item.isArchiveEntry || item.isFolder) return 0;
     try {
       return File(item.path).lengthSync();
     } catch (_) {
@@ -386,7 +386,7 @@ class SlideProvider extends ChangeNotifier {
   /// 读取图片修改时间：远端图片直接使用其提供的值，本地图片回退到文件系统。
   static DateTime? _modifiedTime(ImageItem item) {
     if (item.modifiedAt != null) return item.modifiedAt;
-    if (item.path.isEmpty) return null;
+    if (item.path.isEmpty || item.isArchiveEntry) return null;
     try {
       return File(item.path).lastModifiedSync();
     } catch (_) {

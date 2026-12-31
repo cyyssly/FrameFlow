@@ -7,6 +7,8 @@ import 'package:frame_flow/models/image_item.dart';
 import 'package:frame_flow/providers/settings_provider.dart';
 import 'package:frame_flow/l10n/app_localizations.dart';
 import 'package:frame_flow/utils/local_file_image.dart';
+import 'package:frame_flow/utils/archive_path.dart';
+import 'package:frame_flow/utils/archive_entry_image.dart';
 
 /// 瀑布流网格组件：固定列宽，高度按图片宽高比自适应
 class MasonryImageGrid extends StatelessWidget {
@@ -114,18 +116,26 @@ class MasonryImageGrid extends StatelessWidget {
   ///
   /// 使用 [LocalFileImage] 而非 [FileImage]：缓存键带上文件的修改时间与大小，
   /// 同名文件内容被替换后会重新解码，不会一直显示旧缩略图。
-  static ImageProvider imageProviderFor(String path, BuildContext context) =>
-      ResizeImage(LocalFileImage(File(path)), width: decodeWidthFor(context));
+  static ImageProvider imageProviderFor(String path, BuildContext context) {
+    final ImageProvider provider = ArchivePath.isArchiveEntryPath(path)
+        ? ArchiveEntryImage.fromVirtualPath(path)
+        : LocalFileImage(File(path));
+    return ResizeImage(provider, width: decodeWidthFor(context));
+  }
 
-  /// 与 [imageProviderFor] 相同，但支持局域网远端图片（优先使用缩略图）。
+  /// 与 [imageProviderFor] 相同，但支持局域网远端图片（优先使用缩略图），
+  /// 以及子文件夹/压缩包卡片的封面图与压缩包内图片。
   static ImageProvider imageProviderForItem(
     ImageItem item,
     BuildContext context,
   ) {
-    if (!item.isRemote) return imageProviderFor(item.path, context);
-    final url = item.thumbUrl ?? item.remoteUrl;
-    if (url == null || url.isEmpty) return imageProviderFor(item.path, context);
-    return ResizeImage(NetworkImage(url), width: decodeWidthFor(context));
+    if (item.isRemote) {
+      final url = item.thumbUrl ?? item.remoteUrl;
+      if (url != null && url.isNotEmpty) {
+        return ResizeImage(NetworkImage(url), width: decodeWidthFor(context));
+      }
+    }
+    return imageProviderFor(item.displayImagePath, context);
   }
 
   /// 把一批图片真正解码进 [ImageCache]，滚动到它们时即可直接命中缓存。
@@ -162,13 +172,15 @@ class MasonryImageGrid extends StatelessWidget {
       if (!context.mounted) return;
       final chunk = items.skip(i).take(concurrency);
       await Future.wait(
-        chunk.map(
-          (item) => precacheImage(
-            imageProviderForItem(item, context),
-            context,
-            onError: (_, _) {},
-          ),
-        ),
+        chunk
+            .where((item) => item.archiveToolRequirement == null)
+            .map(
+              (item) => precacheImage(
+                imageProviderForItem(item, context),
+                context,
+                onError: (_, _) {},
+              ),
+            ),
       );
     }
   }
@@ -470,19 +482,29 @@ class _MasonryImageCardState extends State<_MasonryImageCard> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      Image(
-                        // 与预解码共用同一个 Provider（含相同的 cacheWidth），
-                        // 卡片滚动到可见区域时可直接命中 ImageCache，无需重新解码
-                        image: MasonryImageGrid.imageProviderForItem(
-                          widget.item,
-                          context,
+                      if (widget.item.archiveToolRequirement != null)
+                        _buildArchiveUnavailable(context)
+                      else
+                        Image(
+                          // 与预解码共用同一个 Provider（含相同的 cacheWidth），
+                          // 卡片滚动到可见区域时可直接命中 ImageCache，无需重新解码
+                          image: MasonryImageGrid.imageProviderForItem(
+                            widget.item,
+                            context,
+                          ),
+                          fit: widget.thumbnailFit,
+                          width: double.infinity,
+                          height: double.infinity,
+                          errorBuilder: (_, _, _) => Icon(
+                            widget.item.isFolder
+                                ? Icons.folder
+                                : widget.item.isArchive
+                                ? Icons.archive_outlined
+                                : Icons.broken_image,
+                          ),
                         ),
-                        fit: widget.thumbnailFit,
-                        width: double.infinity,
-                        height: double.infinity,
-                        errorBuilder: (_, _, _) =>
-                            const Icon(Icons.broken_image),
-                      ),
+                      // 子文件夹 / 压缩包卡片常驻显示名称与图片数量
+                      if (!widget.item.isPlainImage) _buildEntryBadge(context),
                       // 悬停 或 选中 时显示覆盖层（只有图标按钮，无暗色遮罩）
                       if (highlighted && widget.showOverlay)
                         _buildOverlay(context),
@@ -494,6 +516,85 @@ class _MasonryImageCardState extends State<_MasonryImageCard> {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  /// 缺少系统解压工具时的压缩包占位：不显示缩略图，直接给出提示文本
+  Widget _buildArchiveUnavailable(BuildContext context) {
+    final loc = AppLocalizations.of(context);
+    return Container(
+      color: const Color(0xFF263238),
+      padding: const EdgeInsets.fromLTRB(12, 36, 12, 12),
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.archive_outlined, size: 36, color: Colors.white54),
+          const SizedBox(height: 8),
+          Flexible(
+            child: Text(
+              loc.archiveToolRequirementText(
+                widget.item.archiveToolRequirement,
+              ),
+              textAlign: TextAlign.center,
+              maxLines: 4,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white70,
+                fontSize: 12,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 子文件夹 / 压缩包卡片顶部的名称与数量标记
+  Widget _buildEntryBadge(BuildContext context) {
+    final loc = AppLocalizations.of(context);
+    final item = widget.item;
+    final icon = item.isFolder ? Icons.folder : Icons.archive_outlined;
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: 0,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.black.withValues(alpha: 0.72), Colors.transparent],
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: Colors.white),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                item.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            if (item.imageCount != null) ...[
+              const SizedBox(width: 4),
+              Text(
+                loc.imagesCount(item.imageCount!),
+                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+            ],
+          ],
         ),
       ),
     );
